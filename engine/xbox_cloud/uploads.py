@@ -68,7 +68,7 @@ def same_target(a,b):
     return all(str(a.get(k,''))==str(b.get(k,'')) for k in ('xuid','title_id','scid','pfn'))
 
 
-def execute(storage,directory,after_path,progress=lambda *args,**kwargs:None):
+def execute(storage,directory,after_path,progress=lambda *args,**kwargs:None,after_selected=None):
     directory=Path(directory);plan,source=validate_plan(directory);require_gta6(plan['target']);require_gta6(storage.target)
     if not same_target(plan['target'],storage.target) or storage.identity.xuid!=plan['target']['xuid']:raise ToolError('The connected account or game differs from the upload preview')
     if storage.http.audit.environment!='microsoft-live' and not storage.http.mock:raise ToolError('Unsupported transport environment')
@@ -82,9 +82,15 @@ def execute(storage,directory,after_path,progress=lambda *args,**kwargs:None):
     record('Preflight')
     try:
         storage.acquire_lock();locked=True;record('AcquireLock')
-        fresh=backup(storage,directory/'before-upload');record('IndependentBackupVerified')
+        selected=[c['name'] for c in plan['containers']]
+        fresh=backup(storage,directory/'before-upload',selected=selected);record('IndependentBackupVerified')
         preflight={}
         ids={a['atom'].split(',')[0].lower() for c in fresh['containers'] for a in c['atoms']}
+        containers,_=storage.list_containers()
+        for c in containers:
+            if c['fileName'] not in selected:
+                manifest,_=storage.manifest(c['fileName'])
+                ids.update(a['atom'].split(',')[0].lower() for a in atoms_of(manifest))
         for entry in plan['containers']:
             before=select_container(fresh,entry['name']);old=select_container(source,entry['name'])
             if not before.get('etag'):raise ToolError('The server returned no version; upload refused')
@@ -122,7 +128,7 @@ def execute(storage,directory,after_path,progress=lambda *args,**kwargs:None):
             status['state']='verified';record('CloudReadbackVerified')
         journal['cloud_verified']=True;journal['outcome']='verified'
         try:
-            backup(storage,after_path);journal['after']=str(after_path)
+            backup(storage,after_path,selected=after_selected or [c['container']['fileName'] for c in source['containers']]);journal['after']=str(after_path)
         except Exception as exc:
             journal['warning']='refresh_failed';journal['refresh_error']=type(exc).__name__
         record('Complete')

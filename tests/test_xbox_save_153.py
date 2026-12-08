@@ -259,10 +259,10 @@ class AfterASend(Base):
         first = self.c.batch
         real = TX.uploads.backup
 
-        def no_after(storage, out):                     # the read-back after the send fails (journal: refresh_failed)
+        def no_after(storage, out, **options):
             if Path(out).name == 'after-upload':
                 raise OSError('disk full')
-            return real(storage, out)
+            return real(storage, out, **options)
         with patch('xbox_cloud.uploads.backup', no_after):
             self.c.upload()
         self.assertEqual(self.c.transfer['status'], 'verified')
@@ -362,7 +362,7 @@ drafts = true;
 out.drafts = show({batch: 'b', pending: 0, editorActive: true});
 console.log(JSON.stringify(out));
 """ % self.XB
-        out = json.loads(subprocess.run(['node', '-e', script], capture_output=True, text=True, check=True).stdout)
+        out = json.loads(subprocess.run(['node'], input=script, capture_output=True, text=True, encoding='utf-8', check=True).stdout)
         upload = 'data-xbox-action="upload"'
         self.assertIn('Nothing to send yet: you haven’t changed anything in this download.', out['none'])
         self.assertIn(upload + ' disabled', out['none'])

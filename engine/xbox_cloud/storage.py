@@ -97,7 +97,7 @@ class Storage:
                              device_present=identity.device_present, signed=identity.signer is not None or getattr(identity, 'native_signing', False),
                              update_method=update_method)
 
-    def call(self, method, suffix="", *, stage, body=None, expected=(200,), retry=False, extra=None):
+    def call(self, method, suffix="", *, stage, body=None, expected=(200,), retry=False, extra=None, response_limit=None):
         self.identity.validate()
         url = self.root + suffix
         payload = json.dumps(body, separators=(",", ":")).encode() if body is not None else None
@@ -113,8 +113,9 @@ class Storage:
         if self.identity.signer:
             headers["Signature"] = self.identity.signer.sign_request(method=method, url=url,
                                         body=payload or b"", authorization=auth)
+        options = {'response_limit': response_limit} if response_limit is not None else {}
         return self.http.request(method, url, stage=stage, headers=headers, data=payload,
-                                 expected=expected, retry=retry)
+                                 expected=expected, retry=retry, **options)
 
     @staticmethod
     def correlation():
@@ -157,6 +158,26 @@ class Storage:
     def download(self, atom):
         identifier = atom if "," in atom else atom + ",binary"
         return self.call("GET", "/" + quote(identifier, safe=",-"), stage="DownloadAtom", retry=True).content
+
+    def preview(self, atom, size, partial=False):
+        if not isinstance(size, int) or not 0 < size <= 4096:
+            raise ToolError('Invalid preview size')
+        identifier = atom if ',' in atom else atom + ',binary'
+        extra = {'Range': f'bytes=0-{size - 1}'} if partial else None
+        r = self.call('GET', '/' + quote(identifier, safe=',-'), stage='PreviewHeader',
+                      expected=(200, 206, 400, 405, 416, 501), retry=True,
+                      extra=extra, response_limit=size)
+        if partial:
+            if r.status_code != 206:
+                return None
+            match = re.fullmatch(r'bytes 0-(\d+)/(\d+)', r.headers.get('content-range', ''))
+            if not match or int(match[1]) != size - 1 or int(match[2]) < size:
+                return None
+        elif r.status_code != 200:
+            raise ToolError('Save header could not be read')
+        if len(r.content) != size:
+            raise ToolError('Invalid save preview length')
+        return r.content
 
     def get_uri(self, atom, size):
         r = self.call("POST", "/atoms/" + atom, stage="GetBlobUri", body={"size": size}, expected=(200, 201))

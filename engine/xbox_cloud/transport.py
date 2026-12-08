@@ -157,21 +157,26 @@ class Transport:
         if self.broker:
             self.broker.close()
 
-    def _send(self, method, url, headers, body):
+    def _send(self, method, url, headers, body, response_limit=None):
         if check_url(url) == 'broker':
             # The broker adds the credentials; nothing that looks like one is passed to it.
             clean = {k.lower(): v for k, v in (headers or {}).items()
                      if k.lower() not in {'authorization', 'signature', 'host', 'content-length', 'cookie'}}
-            reply = self.broker.exchange({'command': 'http', 'method': method, 'url': url, 'headers': clean,
-                                          'body_base64': base64.b64encode(body or b'').decode()})
+            command = {'command': 'http', 'method': method, 'url': url, 'headers': clean,
+                       'body_base64': base64.b64encode(body or b'').decode()}
+            if response_limit is not None:
+                command['response_limit'] = response_limit
+            reply = self.broker.exchange(command)
             return Response(reply['status'], reply.get('headers') or {}, base64.b64decode(reply.get('body_base64') or ''))
         return self.direct(method, url, headers, body, self.timeout)
 
-    def request(self, method, url, *, stage, headers=None, data=None, json_body=None, expected=(200,), retry=False):
+    def request(self, method, url, *, stage, headers=None, data=None, json_body=None, expected=(200,), retry=False, response_limit=None):
+        if response_limit is not None and (method != 'GET' or type(response_limit) is not int or not 0 < response_limit <= 4096):
+            raise ToolError('Invalid preview request')
         body = json.dumps(json_body, separators=(",", ":")).encode() if json_body is not None else data
         for attempt in range(self.retries + 1):
             try:
-                r = self._send(method, url, headers, body)
+                r = self._send(method, url, headers, body, response_limit) if response_limit is not None else self._send(method, url, headers, body)
             except (OSError, ssl.SSLError) as exc:
                 self.audit.emit(stage=stage, method=method, status=None, error_type=type(exc).__name__, attempt=attempt)
                 if retry and attempt < self.retries:

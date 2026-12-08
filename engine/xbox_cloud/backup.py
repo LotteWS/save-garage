@@ -3,19 +3,26 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+from urllib.parse import quote
 
 from .common import ToolError, canonical, now, read_json, safe_file, sha, write_json
 from .storage import atoms_of, reference_fingerprint
 
 
-def backup(storage, out):
+def backup(storage, out, selected=None, versions=None):
+    containers, pages = storage.list_containers()
+    if selected is not None:
+        if not isinstance(selected, list) or not selected or any(not isinstance(n, str) for n in selected) or len(set(selected)) != len(selected):
+            raise ToolError('Select at least one save container')
+        if not set(selected) <= {c['fileName'] for c in containers}:
+            raise ToolError('A selected cloud slot is missing')
+        containers = [c for c in containers if c['fileName'] in selected]
     out = Path(out).resolve()
     # mkdir without exist_ok deliberately refuses any existing destination.
     out.mkdir(parents=True, exist_ok=False)
     target = copy.deepcopy(storage.target)
     target["xuid"] = storage.identity.xuid
     write_json(out / "title_metadata.json", target)
-    containers, pages = storage.list_containers()
     write_json(out / "container-index.json", pages)
     inventory = {}
     def save(relative, data):
@@ -25,10 +32,15 @@ def backup(storage, out):
             f.write(data)
         inventory[relative] = {"size": len(data), "sha256": sha(data)}
     records = []
-    for index, container in enumerate(containers):
+    for container in containers:
         filename = container["fileName"]
         manifest, response = storage.manifest(filename)
-        prefix = f"containers/{index:04d}"
+        if versions is not None:
+            expected = versions.get(filename)
+            etag = response.headers.get('etag') or container.get('etag')
+            if not expected or canonical(manifest) != canonical(expected['manifest']) or (expected.get('etag') and etag != expected['etag']):
+                raise ToolError('Cloud save changed since download')
+        prefix = "containers/" + quote(filename, safe=",._-")
         manifest_path = prefix + "/manifest.raw.json"
         save(manifest_path, response.content)
         record = {"container": container, "manifest_path": manifest_path,
@@ -47,6 +59,8 @@ def backup(storage, out):
             raise ToolError("Container changed while downloading; backup incomplete, retry to a new directory")
         records.append(record)
     latest, _ = storage.list_containers()
+    if selected is not None:
+        latest = [c for c in latest if c['fileName'] in selected]
     if canonical(latest) != canonical(containers):
         raise ToolError("Container index changed during backup; backup incomplete")
     for name in ("title_metadata.json", "container-index.json"):
@@ -54,6 +68,8 @@ def backup(storage, out):
         inventory[name] = {"size": len(raw), "sha256": sha(raw)}
     result = {"schema": 1, "complete": True, "created_utc": now(), "target": target,
               "environment": storage.http.audit.environment, "containers": records, "files": inventory}
+    if selected is not None:
+        result['scope'] = {'kind': 'selected', 'containers': [c['fileName'] for c in containers]}
     write_json(out / "backup.json", result, exclusive=True)
     verify(out)
     return result
@@ -89,6 +105,9 @@ def verify(root):
                 raise ToolError("Backup Atom inventory mismatch")
             if "size" in a and a["size"] != saved["size"]:
                 raise ToolError("Backup Atom size mismatch")
+    scope = result.get('scope')
+    if scope is not None and (scope.get('kind') != 'selected' or len(scope.get('containers', [])) != len(names) or set(scope['containers']) != names):
+        raise ToolError('Backup scope differs from its container inventory')
     return result
 
 

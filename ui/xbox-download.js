@@ -14,13 +14,15 @@
   let step = 'connect', bridge, state = {}, revision = '', message = '', understood = false;
   let failure = null;   // 1.53.0: what failed, as {code, detail, log}, for the page's problem card (window.SGProblem)
   let requestPending = false, leaving = false;
+  let selected = new Set(), catalogId = null;
+  let downloadView = 'slots', slotsScroll = 0;
   // Open a save from this computer (1.52.0, Pilliwinx): what /api/platform/inspect said of the file, folder or zip
   // (info), the save of it to use (save), the slot of this account to replace (container), and the read in progress
   let place = {};
   const cloud = () => state.xboxCloud || {};
   const busy = () => requestPending || state.job?.status === 'running';
   function button(action, text, disabled=false) {
-    return `<button type="button" class="btn${['next','signin','confirm','download','editor','upload'].includes(action)?' primary':''}" data-xbox-action="${action}" ${disabled?'disabled':''}>${text}</button>`;
+    return `<button type="button" class="btn${['next','signin','confirm','download','editor','previous-editor','upload'].includes(action)?' primary':''}" data-xbox-action="${action}" ${disabled?'disabled':''}>${text}</button>`;
   }
   function navMarkup() {
     const i=steps.findIndex(s=>s[0]===step);
@@ -31,7 +33,7 @@
     if(!steps.some(s=>s[0]===next)) return;
     if(next!=='connect'&&!understood) next='connect';
     step=next; message='';failure=null; bridge?.refresh();
-    if(next==='edit'&&cloud().batch&&cloud().keys&&!cloud().editorActive&&!busy()) perform('editor');
+    if(next==='edit'&&cloud().batch&&cloud().keys&&!cloud().editorActive&&(!state.localEdit||state.xboxCloudSession)&&!busy()) perform('editor');
   }
   function renderStatus(el) {
     const c=cloud();
@@ -47,17 +49,68 @@
   }
   const percent = s => s.percent==null ? '' : esc(s.percent)+'%';
   // an ISO 8601 time as "6 Dec 2026, 07:27" in the page's language and this computer's time zone ('' when unknown)
-  function when(iso) {
+  function when(iso, seconds=false) {
     const d=new Date(typeof iso==='string'?iso:NaN);
     if(isNaN(d))return '';
-    try{return new Intl.DateTimeFormat(document.documentElement.lang||undefined,{dateStyle:'medium',timeStyle:'short'}).format(d);}
+    try{return new Intl.DateTimeFormat(document.documentElement.lang||undefined,{dateStyle:'medium',timeStyle:seconds?'medium':'short'}).format(d);}
     catch{return d.toISOString().slice(0,16).replace('T',' ');}
   }
   // a labelled line of a save card: the label is translated, the value (a time, a name) is not
   const fact = (label, value) => value ? `<small class="sgxb-fact"><span>${label}</span> <span data-no-i18n>${esc(value)}</span></small>` : '';
   // savedAt: the time the game wrote into the save's own header; cloudAt: when the console last stored it in the cloud
-  function saveList() {
-    return `<div class="sgxb-saves">${(cloud().saves||[]).map(s=>`<div class="save"><span class="t" data-no-i18n>${esc(s.title||s.slot)}</span><strong data-no-i18n>${percent(s)}</strong><small data-no-i18n>${esc(s.slot)}</small>${fact('Saved in the game:',when(s.savedAt))}${fact('Stored in the Xbox cloud:',when(s.cloudAt))}${s.replaced?`<small class="sgxb-replaced">Put here from this computer. It replaces the old save in this slot when you choose Send to Xbox.</small>${fact('From:',s.replaced.from)}`:''}</div>`).join('')}</div>`;
+  function saveList(saves=cloud().saves||[]) {
+    return `<div class="sgxb-saves" data-xbox-card-list>${saves.map(s=>`<div class="save"><span class="t" data-no-i18n>${esc(s.title||s.slot)}</span><strong data-no-i18n>${percent(s)}</strong><small data-no-i18n>${esc(s.slot)}</small>${fact('Saved in the game:',when(s.savedAt))}${fact('Stored in the Xbox cloud:',when(s.cloudAt))}${s.replaced?`<small class="sgxb-replaced">Put here from this computer. It replaces the old save in this slot when you choose Send to Xbox.</small>${fact('From:',s.replaced.from)}`:''}</div>`).join('')}</div>`;
+  }
+  const backTop = () => `<div class="sgxb-download-content" data-xbox-backtop hidden>${button('top','Back to top')}</div>`;
+  function updateBackTop() {
+    const screen=document.querySelector('[data-sgxb-screen="download"]'), footer=screen?.querySelector('[data-xbox-backtop]');
+    if(!footer)return;
+    footer.hidden=true;
+    const list=screen.querySelector('[data-xbox-card-list]');
+    footer.hidden=!(list?.children.length&&list.getBoundingClientRect().bottom+window.scrollY>window.innerHeight+1);
+  }
+  function showDownloads(view) {
+    if(downloadView==='slots')slotsScroll=window.scrollY;
+    downloadView=view;message='';failure=null;bridge?.refresh();
+    window.requestAnimationFrame(()=>window.scrollTo({top:view==='slots'?slotsScroll:0,behavior:'auto'}));
+  }
+  function downloadedPage() {
+    const c=cloud(), previous=downloadView==='previous', data=previous?c.previous:null;
+    const saves=previous?data?.saves||[]:c.currentSaves||[];
+    const timestamp=previous?data?.downloadedAt:c.currentDownloadedAt;
+    return `<section class="title-card st3-head sgxb-download-subpage ${previous?'sgxb-previous-download':''}">
+      <div class="row">${button('back-slots','Back to slot list')}${button(previous?'previous-folder':'current-folder','Open download directory',!saves.length)}${previous?button('previous-editor',c.keys?'Edit previous download':'Download format keys and open editor',busy()||!saves.length):''}</div>
+      <h1 id="xbox-download-heading" tabindex="-1">${previous?'Previous download':'Downloaded this time'}</h1>
+      ${timestamp?`<p class="sgxb-download-time" data-no-i18n>${esc(when(timestamp,true))}</p>`:''}
+      </section>${saves.length?saveList(saves):`<p class="sgxb-empty">${previous?'No previous download record.':'No saves downloaded this time.'}</p>`}${backTop()}`;
+  }
+  function slotPicker() {
+    const c=cloud(), off=busy(), rows=c.catalog||[], downloaded=new Set(c.downloaded||[]);
+    const job=state.job||{};
+    const status=job.status==='running'&&job.kind==='xbox-download'?'Downloading saves…'
+      :job.status==='running'&&['xbox-list','xbox-confirm'].includes(job.kind)?'Reading save slots…'
+      :!c.catalogId?'Refresh the slot list to load your cloud saves.':'';
+    return `<section class="sgxb-picker" aria-labelledby="xbox-slot-heading">
+      <div class="sgxb-picker-toolbar">
+        <div class="sgxb-picker-summary">
+          <div class="sgxb-picker-heading"><h2 id="xbox-slot-heading">Choose saves to download</h2>${button('clear-selection','Clear selection',off||!selected.size)}</div>
+          <p>New selections: <span data-no-i18n>${selected.size}</span></p>
+          ${status?`<p class="sgxb-download-state" role="status">${status}</p>`:''}
+          ${c.catalogAt?fact('List fetched:',when(c.catalogAt)):''}
+          ${downloaded.size?`<div>${button('current-download','View downloaded saves')}</div>`:''}
+        </div>
+        <div class="sgxb-picker-download">${button('download','Download selected saves',off||!selected.size)}</div>
+      </div>
+      ${!c.catalogId?'':!rows.length?'<p>No story save slots were found.</p>':`<div class="sgxb-saves" data-xbox-card-list>${rows.map(s=>`<label class="save sgxb-slot ${downloaded.has(s.container)?'sgxb-slot--downloaded':selected.has(s.container)?'sgxb-slot--selected':''}">
+        <span class="sgxb-slot-heading"><input type="checkbox" data-xbox-slot="${esc(s.container)}" ${selected.has(s.container)||downloaded.has(s.container)?'checked':''} ${off||!s.available||downloaded.has(s.container)?'disabled':''}><span class="t" data-no-i18n>${esc(s.title||s.slot)}</span></span>
+        ${downloaded.has(s.container)?'<small class="sgxb-downloaded-mark">Downloaded</small>':''}
+        <strong data-no-i18n>${s.percent==null?'—':percent(s)}</strong>
+        <small data-no-i18n>${esc(s.slot)}</small>
+        ${fact('Saved in the game:',when(s.savedAt))}${fact('Stored in the Xbox cloud:',when(s.cloudAt))}
+        ${s.size?fact('File size:',(s.size/1048576).toFixed(2)+' MB'):''}
+        ${!s.available?'<small>Preview unavailable. Refresh the slot list.</small>':s.percent==null?'<small>Completion will appear after downloading this save.</small>':''}
+      </label>`).join('')}</div>`}
+      </section>`;
   }
   function localPanel() {
     return `<div class="callout info">Edits stay on this computer until you choose Send to Xbox.</div>`;
@@ -69,18 +122,19 @@
   // account's cloud slots. The engine moves it into the slot (platforms.fit_slot); Send to Xbox sends it.
   function placePanel() {
     const c=cloud(), saves=c.saves||[], off=busy()||place.busy;
+    const local=!c.batch;
     if(!place.container||!saves.some(s=>s.container===place.container))place.container=saves[0]?.container;
     const target=saves.find(s=>s.container===place.container);
     const info=place.info, ok=(info?.saves||[]).filter(x=>x.supported);
     if(info&&!ok.some(x=>x.id===place.save))place.save=ok[0]?.id;
-    const chosen=ok.find(x=>x.id===place.save);
+    const chosen=local?null:ok.find(x=>x.id===place.save);
     const label=x=>[x.title||x.name||x.slot||x.path||'',x.slot||'',x.percent==null?'':x.percent+'%'].filter(Boolean).join(' · ');
-    const found = place.busy ? `<p class="sgxb-status">${ic('spinner')}Reading the file…</p>`
+    const found = local ? bridge?.localFiles?.()||'' : place.busy ? `<p class="sgxb-status">${ic('spinner')}Reading the file…</p>`
       : place.error ? problemHtml(place.fail||{code:'xbox_cloud_failed',detail:place.error},3)
       : info ? `${fact('File:',info.fileName)}${ok.length>1?`<label for="xbox-place-save">Save to put on your Xbox</label><select id="xbox-place-save">${ok.map(x=>`<option value="${x.id}" ${x.id===place.save?'selected':''}>${esc(label(x))}</option>`).join('')}</select>`:chosen?fact('Save to put on your Xbox:',label(chosen)):''}` : '';
     return `<div class="panel sgxb-place"><h2>Open a save from this computer</h2>
       <p>Someone else’s save, or your own from another platform: a file, the folder holding Save Game Data and Save Game Header, or a zip.</p>
-      <div class="row"><label class="btn file-btn">${ic('upload')}<span>Choose a file</span><input type="file" id="xbox-place-file" hidden ${off?'disabled':''}></label><label class="btn file-btn">${ic('upload')}<span>Choose a folder</span><input type="file" id="xbox-place-folder" webkitdirectory hidden ${off?'disabled':''}></label></div>
+      <div class="row"><label class="btn file-btn">${ic('upload')}<span>Choose a file</span><input type="file" ${local?'data-local-open':'id="xbox-place-file"'} hidden ${off?'disabled':''}></label><label class="btn file-btn">${ic('upload')}<span>Choose a folder</span><input type="file" ${local?'data-local-folder':'id="xbox-place-folder"'} webkitdirectory hidden ${off?'disabled':''}></label></div>
       ${found}
       ${chosen?`<label for="xbox-place-slot">Slot to replace</label><select id="xbox-place-slot">${saves.map(s=>`<option value="${esc(s.container)}" ${s.container===place.container?'selected':''}>${esc(s.title||s.slot)} · ${esc(s.slot)}${s.percent==null?'':' · '+percent(s)}</option>`).join('')}</select>
       ${target?`<div class="callout sgxb-replace"><p>${fact('This slot will be replaced:',`${target.title||target.slot} · ${target.slot}`)}${c.identity?fact('Xbox account:',c.identity.gamertag):''}</p><p>The save there is replaced when you choose Send to Xbox. Your download stays as it was, and Send to Xbox downloads a fresh backup first, so Restore backup can put the old save back.</p></div>`:''}
@@ -135,9 +189,10 @@
   }
   function pageBody() {
     const c=cloud(), disabled=busy();
+    if(['operations','edit'].includes(step)&&!c.batch)return `<section class="title-card st3-head"><span class="step-chips st3-xwhere"><span class="st3-here">You are here:</span> <span class="chip">Step ${step==='operations'?4:5} of 6</span></span><h1>${step==='operations'?'Operations':'Edit'}</h1></section>`;
     if(step==='connect')return intro();
     if(step==='signin')return `<section class="title-card st3-head"><span class="step-chips st3-xwhere"><span class="st3-here">You are here:</span> <span class="chip">Step 2 of 6</span></span><h1>Sign in to Xbox</h1><p>Open the Xbox app to choose or change your account, then check the account here.</p><div class="row">${button('app','Open Xbox app')}${button('signin','Check Xbox account',disabled)}</div>${c.identity?`<div class="panel"><h2>Confirm your Xbox account</h2><p data-no-i18n>${esc(c.identity.gamertag)} · ${esc(c.identity.xuid)}</p><label for="xbox-title">Game</label><select id="xbox-title">${(c.games||[]).map(g=>`<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('')}</select><div class="row">${button('confirm','Use this account',disabled||!c.games?.length)}</div>${!c.games?.length?'<p>No GTA VI cloud storage metadata was found for this account.</p>':''}</div>`:''}</section>`;
-    if(step==='download')return `<section class="title-card st3-head"><span class="step-chips st3-xwhere"><span class="st3-here">You are here:</span> <span class="chip">Step 3 of 6</span></span><h1>Download Xbox saves</h1><p>Download a complete backup of this account’s GTA VI cloud saves.</p><div class="row">${button('download','Download saves',disabled||!c.connected)}</div></section><div class="sgxb-download-content"><button type="button" class="btn" data-xbox-action="folder" ${c.batch?'':'disabled'}>${ic('data')}Open download directory</button><div class="sgxb-timestamp" data-no-i18n>${esc(c.batch||'')}</div><p>${!c.batch?'No download yet':c.restored?'Last download, kept on this computer. Download saves again before you send if you played since.':'Download complete'}</p></div>${saveList()}`;
+    if(step==='download')return downloadView!=='slots'?downloadedPage():`<section class="title-card st3-head"><span class="step-chips st3-xwhere"><span class="st3-here">You are here:</span> <span class="chip">Step 3 of 6</span></span><h1 id="xbox-download-heading" tabindex="-1">Download Xbox saves</h1><p>Preview your slots, then download the saves you choose.<br>If you want to edit a save you already have without downloading from the cloud, choose Next.</p><div class="row">${button('list','Refresh slot list',disabled||!c.connected)}<button type="button" class="btn" data-xbox-action="current-folder" ${c.hasDownloadDirectory||c.batch?'':'disabled'}>${ic('data')}Open download directory</button>${button('previous','Open previous download list',disabled)}</div></section>${slotPicker()}${backTop()}`;
     if(step==='operations')return `<section class="title-card st3-head"><span class="step-chips st3-xwhere"><span class="st3-here">You are here:</span> <span class="chip">Step 4 of 6</span></span><h1>Operations</h1><p>The original download is kept intact. Prepared files belong in its editable folder.</p><div class="row">${button('backup','Save timestamped backup',disabled||!c.batch)}${button('folder','Open download directory',!c.batch)}${button('backup-folder','Open backup directory',!c.backupFolder)}</div><p class="sgxb-path" data-no-i18n>${esc(c.backupFolder||c.folder||'')}</p><div class="row">${button('editor',c.keys?'Open editor':'Download format keys and open editor',disabled||!c.saves?.length)}</div></section>${saveList()}`;
     if(step==='edit')return `<section class="title-card st3-head"><span class="step-chips st3-xwhere"><span class="st3-here">You are here:</span> <span class="chip">Step 5 of 6</span></span><h1>Edit</h1><p>${c.batch?'Open the downloaded story saves in the editor.':'Download Xbox saves first.'}</p><div class="row">${button('editor',c.keys?'Open editor':'Download format keys and open editor',disabled||!c.saves?.length)}</div></section>`;
     return sendPage();
@@ -145,6 +200,8 @@
   function update(st) {
     state=st;
     const c=cloud();
+    if(catalogId!==c.catalogId){catalogId=c.catalogId;selected=new Set();}
+    for(const name of c.downloaded||[])selected.delete(name);
     revision=JSON.stringify([c,st.job?.id,st.job?.status,st.job?.stage,requestPending,message,understood]);
     if(!active()&&st.xboxCloudSession&&st.job?.status!=='running'&&!leaving){
       leaving=true;
@@ -177,16 +234,28 @@
     return '';
   }
   function renderInto(main) {
-    const key=[step,revision,understood,requestPending,message,JSON.stringify(place)].join('|');
+    const key=[step,downloadView,revision,understood,requestPending,message,JSON.stringify(place),JSON.stringify([...selected])].join('|');
     if(main.dataset.xboxKey!==key || !main.querySelector('[data-sgxb-screen]')) {
       main.dataset.xboxKey=key;
       const problem = step==='send'||step==='connect' ? '' : problemHtml();
       const note = step==='send'||step==='connect' ? '' : problem || `<p class="sgxb-message" role="status">${esc(errorText()||(busy()?'Working…':''))}</p>`;
-      main.innerHTML=`<div class="sgxb-page" data-sgxb-screen="${step}">${navMarkup()}${pageBody()}${step==='operations'&&cloud().batch?placePanel():''}${note}</div>`;
+      main.innerHTML=`<div class="sgxb-page" data-sgxb-screen="${step}">${navMarkup()}${pageBody()}${step==='operations'||step==='edit'&&!cloud().batch?placePanel():''}${note}</div>`;
+      window.requestAnimationFrame(updateBackTop);
     }
   }
   async function perform(action) {
+    if(action==='top'){
+      document.querySelector('#xbox-download-heading')?.focus({preventScroll:true});
+      window.scrollTo({top:0,behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});
+      return;
+    }
     if(requestPending)return;
+    if(action==='back-slots'){
+      if(!cloud().previousActive){showDownloads('slots');return;}
+      action='back-current';
+    }
+    if(action==='clear-selection'){selected.clear();bridge.refresh();return;}
+    if(action==='download'&&!selected.size)return;
     if(action==='place'){await placeSave();return;}
     if(action==='next'){if(understood)go('signin');return;}
     if(['upload','send-edits'].includes(action)){await send(false);return;}
@@ -195,16 +264,25 @@
     try {
       if(action==='keys'){await bridge.request('/api/xbox/keys',{fetch:true});return;}
       let body={};
+      if(action==='download')body={containers:[...selected],catalogId:cloud().catalogId};
       if(action==='confirm')body.titleId=document.querySelector('#xbox-title')?.value||cloud().games?.[0]?.id;
       if(action==='editor')body.fetchKeys=true; // the button names the key file download
+      if(action==='previous-editor')body={batch:cloud().previous?.batch,fetchKeys:true};
       if(action==='folder')body.which='download';
+      if(action==='previous-folder'){action='folder';body.which='previous';}
+      if(action==='current-folder'){action='folder';body.which='current';}
       if(action==='backup-folder'){action='folder';body.which='backup';}
-      const out=await bridge.request('/api/xbox-cloud/'+action,body);
+      const endpoint={'previous-editor':'editprevious','current-download':'usecurrent','back-current':'backcurrent'}[action]||action;
+      const out=await bridge.request('/api/xbox-cloud/'+endpoint,body);
       if(out.job) {
         const origin=step;
         await waitJob(out.job);
-        if(action==='confirm'&&step===origin)go('download');
-        if(action==='editor'&&step===origin)go('edit');
+        if(action==='confirm'&&step===origin){downloadView='slots';go('download');}
+        if(action==='previous'&&step===origin)showDownloads('previous');
+        if(action==='download'&&step===origin)showDownloads('current');
+        if(action==='current-download'&&step===origin)showDownloads('current');
+        if(action==='back-current'&&step===origin)showDownloads('slots');
+        if(['editor','previous-editor'].includes(action)&&step===origin)go('edit');
       }
     } catch(e){message=errors[e.code]||e.message||errors.xbox_cloud_failed;failure=fail(e);}
     finally{requestPending=false;bridge.refresh();}
@@ -284,6 +362,9 @@
     xbox_sent_already:'Nothing new to send: your Xbox has these edits already. Start GTA VI on the Xbox to load them, or make more edits first.',
     xbox_confirm_needed:'Confirm the send first.',
     xbox_cloud_failed:'The Xbox cloud step failed. Check that the Xbox app is signed in, close and reopen Save Garage, then try again. If it fails again, restart the PC. Show details says what went wrong.',
+    xbox_slots_select:'Choose at least one save slot.',
+    xbox_slots_refresh:'Refresh the slot list, then choose the saves to download.',
+    xbox_previous_unavailable:'The previous download could not be read. Open the download directory to check its files.',
     xbox_folder_failed:'The backup directory could not be selected.',
     xbox_app_missing:'Save Garage couldn’t start inside the Xbox app. Install or update the Xbox app from the Microsoft Store, open it once, then try again.',
     xbox_gaming_services:'The Xbox app’s sign-in parts are missing or out of date. Update the Xbox app and Gaming Services in the Microsoft Store, restart the PC, then try again.',
@@ -311,12 +392,18 @@
   },true);
   document.addEventListener('change',e=>{
     if(!active())return;
+    if(e.target.dataset?.xboxSlot!==undefined&&!e.target.disabled){
+      if(e.target.checked)selected.add(e.target.dataset.xboxSlot);else selected.delete(e.target.dataset.xboxSlot);
+      bridge?.refresh();
+    }
     if(e.target.id==='xbox-place-file'){const f=e.target.files?.[0];if(f)placeOpen(f,f.name);}
     if(e.target.id==='xbox-place-folder')placeFolder(e.target.files);
     if(e.target.id==='xbox-place-save'){place.save=Number(e.target.value);bridge?.refresh();}
     if(e.target.id==='xbox-place-slot'){place.container=e.target.value;bridge?.refresh();}
     if(e.target.matches?.('[data-xbox-ack]')){understood=e.target.checked;bridge?.refresh();}
   });
+  window.addEventListener?.('resize',updateBackTop);
+  document.fonts?.ready.then(updateBackTop);
   window.SGXboxFlow=Object.freeze({steps,errors,bind:b=>{bridge=b;},update,go,getStep:()=>step,renderInto,
     renderStatus,renderRoute,uploadNotice,uploadWarning:UPLOAD_WARNING,editorNav:navMarkup,editorSend,localPanel});
 })(window,document);

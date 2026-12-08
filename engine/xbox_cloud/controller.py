@@ -10,10 +10,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import uuid
 
-from . import backup, discovery, errors, uploads, workspaces
-from .common import GTA6_TITLE_ID, ToolError, read_json, require_gta6, safe_file, sha
+from . import backup, catalog, discovery, errors, uploads, workspaces
+from .common import GTA6_TITLE_ID, ToolError, now, read_json, require_gta6, safe_file, sha
 
 
 def gta_vi(name):
@@ -51,6 +52,15 @@ class Controller:
         self.target = None
         self.batch = None
         self.saves = []
+        self.catalog = []
+        self.catalog_versions = {}
+        self.catalog_id = None
+        self.catalog_at = None
+        self.downloaded_at = None
+        self.previous = None
+        self.previous_active = False
+        self.current_workspace = None
+        self.round_started = stamp()
         self.editor = None
         self.exported = None
         self.transfer = None
@@ -59,10 +69,6 @@ class Controller:
         self.sent = False                       # this download is the cloud read back after a send (adopt)
         self._pending = None                    # pending()'s answer, kept while the editable files stay as they are
         atexit.register(self.close)
-        try:
-            self.restore_last()
-        except Exception:
-            pass                                # the page then shows No download yet, as before
 
     def close(self):
         if self.storage:
@@ -70,13 +76,27 @@ class Controller:
         elif self.broker:
             self.broker.close()
         self.storage = self.broker = None
+        self.catalog = []
+        self.catalog_versions = {}
+        self.catalog_id = None
+        self.catalog_at = None
 
     def public(self):
         with self.app.LOCK:
+            current = self.current_workspace if self.previous_active else {'batch': self.batch, 'saves': self.saves, 'downloaded_at': self.downloaded_at}
+            fields = ('container', 'slot', 'title', 'percent', 'savedAt', 'cloudAt', 'replaced')
             return {'supported': os.name == 'nt', 'experimental': True, 'tested': False, 'identity': self.identity,
                     'games': [{'id': g['id'], 'name': g['name']} for g in self.games],
                     'connected': self.storage is not None, 'batch': self.batch.name if self.batch else None,
+                    'catalog': copy.deepcopy(self.catalog), 'catalogId': self.catalog_id,
+                    'catalogAt': self.catalog_at, 'downloadedAt': self.downloaded_at,
+                    'downloaded': [s['container'] for s in current['saves']], 'previous': copy.deepcopy(self.previous),
+                    'previousActive': self.previous_active,
+                    'currentBatch': current['batch'].name if current['batch'] else None,
+                    'currentDownloadedAt': current['downloaded_at'],
+                    'currentSaves': [{k: v for k, v in s.items() if k in fields} for s in current['saves']],
                     'folder': str(self.batch) if self.batch else None, 'backupFolder': str(self.exported) if self.exported else None,
+                    'hasDownloadDirectory': (self.root / 'downloads').is_dir(),
                     'saves': [{k: v for k, v in s.items() if k in ('container', 'slot', 'title', 'percent', 'savedAt', 'cloudAt', 'replaced')} for s in self.saves],
                     'restored': bool(self.batch and self.restored),
                     'editorActive': bool(self.batch and self.app.STATE.get('xboxCloudSession') == self.batch.name),
@@ -90,12 +110,14 @@ class Controller:
 
     def sign_in(self):
         # Sign-in never silently selects or confirms the account used for writing.
+        self.activate_current()
         self.leave_editor()
         self.close()
         self.identity = self.target = None
         self.games = []
         self.batch = self.editor = self.exported = self.restore_point = self.transfer = None
         self.saves = []
+        self.downloaded_at = self.previous = None
         self.restored = self.sent = False
         self.app.stage('xbox_signing_in')
         broker = self.broker_for()
@@ -105,7 +127,6 @@ class Controller:
             self.games = games
         finally:
             broker.close()
-        self.restore_last(self.identity['xuid'])     # this account's last download, if it has one here
         self.app.stage('xbox_account_ready')
 
     def confirm(self, title_id):
@@ -134,19 +155,127 @@ class Controller:
             raise ToolError('xbox_not_connected')
         self.storage.identity.validate()
 
-    def download(self):
+    def list_slots(self):
+        self.require_connection()
+        self.activate_current()
+        self.leave_editor()
+        self.batch = self.editor = self.exported = self.transfer = self.restore_point = None
+        self.saves = []
+        self.downloaded_at = self.previous = None
+        self.restored = self.sent = False
+        self._pending = None
+        self.round_started = stamp()
+        self.catalog, self.catalog_versions, self.catalog_id = [], {}, None
+        self.catalog_at = None
+        self.app.stage('xbox_listing')
+        rows, versions = catalog.scan(self.storage, self.app.xboxsave)
+        self.catalog, self.catalog_versions = rows, versions
+        self.catalog_id = uuid.uuid4().hex
+        self.catalog_at = now()
+        self.app.stage('xbox_slots_ready')
+
+    def previous_download(self):
+        self.previous = None
+        root = self.root / 'downloads'
+        if not root.is_dir():
+            return
+        xuid = self.identity['xuid'] if self.identity else None
+        folders = sorted((p for p in root.iterdir() if p.is_dir() and STAMP_RE.fullmatch(p.name) and p.name < self.round_started), reverse=True)
+        for folder in folders:
+            if not (folder / 'backup.json').is_file():
+                continue
+            try:
+                w, b = workspaces.load(folder)
+                if xuid is not None and str(b['target'].get('xuid')) != str(xuid):
+                    continue
+                saves = self.story_saves(folder, b, w, original_only=True)
+                if not saves:
+                    raise ToolError('xbox_previous_unavailable')
+                fields = ('container', 'slot', 'title', 'percent', 'savedAt', 'cloudAt', 'replaced')
+                self.previous = {'batch': folder.name, 'downloadedAt': b.get('updated_utc', b['created_utc']),
+                                 'folder': str(folder), 'saves': [{k: v for k, v in s.items() if k in fields} for s in saves]}
+                return
+            except (OSError, ValueError, KeyError, TypeError, ToolError, self.app.xboxsave.XboxSaveError) as exc:
+                raise ToolError('xbox_previous_unavailable') from exc
+
+    def activate_current(self):
+        if not self.previous_active:
+            return
+        self.leave_editor()
+        for name, value in self.current_workspace.items():
+            setattr(self, name, value)
+        self.previous_active = False
+        self.current_workspace = None
+
+    def open_previous_editor(self, batch, fetch_keys=False):
+        if not self.previous or batch != self.previous['batch']:
+            raise ToolError('xbox_previous_unavailable')
+        folder = Path(self.previous['folder'])
+        workspace, original = workspaces.load(folder)
+        if self.identity and str(original['target'].get('xuid')) != str(self.identity['xuid']):
+            raise ToolError('xbox_account_changed')
+        saves = self.story_saves(folder, original, workspace)
+        if not saves:
+            raise ToolError('xbox_no_story_saves')
+        if self.previous_active and self.batch == folder:
+            self.open_editor(fetch_keys)
+            return
+        self.activate_current()
+        self.leave_editor()
+        names = ('batch', 'saves', 'editor', 'exported', 'transfer', 'restore_point', 'restored', 'sent', 'downloaded_at', '_pending')
+        self.current_workspace = {name: getattr(self, name) for name in names}
+        self.previous_active = True
+        self.batch, self.saves, self.editor = folder, saves, None
+        self.exported = self.transfer = self.restore_point = self._pending = None
+        self.restored = True
+        self.sent = (folder / 'sent.json').is_file()
+        self.downloaded_at = original.get('updated_utc', original['created_utc'])
+        try:
+            self.open_editor(fetch_keys)
+        except Exception:
+            self.activate_current()
+            raise
+
+    def download_selected(self, selected, catalog_id):
+        if not self.catalog_id or catalog_id != self.catalog_id:
+            raise ToolError('xbox_slots_refresh')
+        if not isinstance(selected, list) or not selected or any(not isinstance(n, str) for n in selected) or len(selected) != len(set(selected)):
+            raise ToolError('xbox_slots_select')
+        if not set(selected) <= set(self.catalog_versions):
+            raise ToolError('xbox_slots_refresh')
+        self.activate_current()
+        downloaded = {s['container'] for s in self.saves}
+        fresh = [name for name in selected if name not in downloaded]
+        if not fresh:
+            raise ToolError('xbox_slots_select')
+        self.download(fresh, self.catalog_versions)
+
+    def download(self, selected=None, versions=None):
         self.require_connection()
         self.leave_editor()
         self.app.stage('xbox_downloading')
-        folder = self.root / 'downloads' / stamp()
-        b = backup.backup(self.storage, folder)
-        w = workspaces.create(folder)
+        if self.batch and selected is not None:
+            incoming = self.root / 'incoming'
+            incoming.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='download-', dir=incoming) as temporary:
+                part = Path(temporary) / 'batch'
+                backup.backup(self.storage, part, selected=selected, versions=versions)
+                workspaces.create(part)
+                workspaces.extend(self.batch, part)
+            folder = self.batch
+            w, b = workspaces.load(folder)
+        else:
+            folder = self.root / 'downloads' / stamp()
+            b = backup.backup(self.storage, folder, selected=selected, versions=versions)
+            w = workspaces.create(folder)
         self.batch, self.saves, self.editor = folder, self.story_saves(folder, b, w), None
+        self.downloaded_at = b.get('updated_utc', b['created_utc'])
+        self._pending = None
         self.exported = self.transfer = self.restore_point = None
         self.restored = self.sent = False
         self.app.stage('xbox_downloaded')
 
-    def story_saves(self, folder, b, w):
+    def story_saves(self, folder, b, w, original_only=False):
         """The story saves of a download: one per container holding a "Save Game Data" ASAV the game wrote (version 2,
         checksum, its "Save Game Header" next to it). What a card shows (title, percentage, time) comes from the save
         the next send would write: the editable copy, once a save was put there; replaced says so. savedAt is the
@@ -177,7 +306,7 @@ class Controller:
             shown = h
             try:
                 edited = safe_file(folder, save['dataPath']).read_bytes()
-                if edited != raw:
+                if not original_only and edited != raw:
                     eh = X.parse_header(edited)
                     X.check_story_header(eh, len(edited))
                     shown = eh
@@ -415,7 +544,8 @@ class Controller:
             directory = self.root / 'transfers' / operation
             uploads.prepare(root, selected, 'restore' if restore else 'edited', directory)
             journal = uploads.execute(self.storage, directory, directory / 'after-upload',
-                                      progress=lambda s: self.app.stage('xbox_uploading'))
+                                      progress=lambda s: self.app.stage('xbox_uploading'),
+                                      after_selected=[c['container']['fileName'] for c in backup.verify(self.batch)['containers']])
             if not journal['cloud_verified']:
                 raise ToolError('xbox_readback_failed')
             if not restore:
@@ -511,7 +641,7 @@ class Controller:
         self.app.stage('xbox_backup_saved')
 
     def open_folder(self, which):
-        p = self.exported if which == 'backup' else self.batch
+        p = self.exported if which == 'backup' else self.batch or self.root / 'downloads'
         if not p or not p.is_dir():
             raise ToolError('xbox_no_download')
         os.startfile(str(p))
@@ -523,12 +653,33 @@ class Controller:
             os.startfile(r'shell:AppsFolder\Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App')
             return {'opened': True}
         if action == 'folder':
+            if body.get('which') == 'current':
+                current = self.current_workspace['batch'] if self.previous_active else self.batch
+                path = current or self.root / 'downloads'
+                if not path.is_dir():
+                    raise self.app.Fail('xbox_no_download')
+                os.startfile(str(path))
+                return {'opened': True}
+            if body.get('which') == 'previous':
+                if not self.previous:
+                    raise self.app.Fail('xbox_no_download')
+                path = Path(self.previous['folder'])
+                if not path.is_dir():
+                    raise self.app.Fail('xbox_no_download')
+                os.startfile(str(path))
+                return {'opened': True}
             if body.get('which') not in ('download', 'backup'):
                 raise self.app.Fail('bad_request')
             self.open_folder(body.get('which'))
             return {'opened': True}
         operations = {'signin': self.sign_in, 'confirm': lambda: self.confirm(str(body.get('titleId', ''))),
-                      'download': self.download, 'editor': lambda: self.open_editor(body.get('fetchKeys') is True),
+                      'previous': self.previous_download,
+                      'editprevious': lambda: self.open_previous_editor(str(body.get('batch') or ''), body.get('fetchKeys') is True),
+                      'usecurrent': self.activate_current,
+                      'backcurrent': self.activate_current,
+                      'list': self.list_slots,
+                      'download': lambda: self.download_selected(body.get('containers'), body.get('catalogId')),
+                      'editor': lambda: self.open_editor(body.get('fetchKeys') is True),
                       'upload': self.upload, 'restore': lambda: self.upload(True), 'backup': self.choose_backup,
                       'prepared': lambda: self.import_prepared(str(body.get('container') or ''), bytes(body.get('data') or b'')),
                       'place': lambda: self.place(str(body.get('upload') or ''), body.get('save'), str(body.get('container') or '')),
@@ -538,6 +689,8 @@ class Controller:
         # Writing to the cloud save needs the page's own confirmation in the request, never just a POST.
         if action in ('upload', 'restore') and body.get('confirmed') is not True:
             raise self.app.Fail('xbox_confirm_needed')
+        if action in ('list', 'download', 'upload', 'restore') and not self.storage:
+            raise self.app.Fail('xbox_not_connected')
         def run():
             try:
                 if os.name != 'nt':

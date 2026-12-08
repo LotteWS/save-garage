@@ -1473,7 +1473,7 @@
   function renderMain() {
     const st = S.state;
     const view = viewFor(st);
-    if (xboxUI() && !SIDE.includes(view) && (view !== 'edit' || !st.xboxCloud?.editorActive)) {
+    if (xboxUI() && !SIDE.includes(view) && (view !== 'edit' || !(st.xboxCloud?.editorActive || st.localEdit && !st.xboxCloudSession))) {
       S.shownView = 'xbox-' + view; S.mainKey = '';
       window.SGXboxFlow.renderInto(main);
       return;
@@ -1494,7 +1494,7 @@
     S.mainKey = key; S.shownView = view;
     const scroll = window.scrollY, inner = keepScrolls(), editor = view === 'edit' ? keepEditor(newView) : null;
     main.innerHTML = (xboxUI() && view === 'edit' ? window.SGXboxFlow.editorNav() : '') + ({connect: viewConnect, signin: viewSignin, pair: viewPair, download: viewDownload, edit: viewEdit, send: viewSend, credits: viewCredits, help: viewHelp, usage: viewUsage})[view]();
-    if (xboxUI() && view === 'edit') main.insertAdjacentHTML('beforeend', window.SGXboxFlow.editorSend());
+    if (xboxUI() && view === 'edit' && st.xboxCloudSession) main.insertAdjacentHTML('beforeend', window.SGXboxFlow.editorSend());
     const kept = editor ? editor() : false;      // the wardrobe editor: the same elements, patched (keepEditor), before anything mounts in it
     const recent = main.querySelector('[data-local-recent]');
     if (recent && !recent.closest('details:not([open])')) showRecent(recent);
@@ -1532,6 +1532,10 @@
   window.SGXboxFlow.bind({
     refresh: () => { S.manualView = null; S.mainKey = ''; renderStatus(); renderRoute(); renderMain(); renderPending(); },
     request: api,
+    localFiles: () => {
+      platLoad();
+      return `<div data-found>${foundBox()}</div><p class="vh" role="status" data-plat-live></p><div data-pick-msg>${pickNote()}</div>`;
+    },
     // Open a save from this computer on the Xbox Operations step (1.52.0): a folder goes up as one zip, as in the PS5
     // flow's Open a save file, and the platform and file errors read as they do there
     zipFolder: files => folderZip(files),
@@ -1858,7 +1862,9 @@
     const keep = [], seen = new Set();
     for (const f of files) {
       const parts = (f.webkitRelativePath || f.name).split('/').filter(Boolean);
-      if (!FOLDER_FILE.test(f.name) && !parts.slice(0, -1).some(p => /^(saves|storage)$/i.test(p) || /~[0-9a-f]{16}$/i.test(p))) continue;
+      const xboxBlob = xboxUI() && /^[0-9]{4}-(Save Game Data|Save Game Header)$/.exec(f.name);
+      if (xboxBlob) parts[parts.length - 1] = xboxBlob[1];
+      if (!FOLDER_FILE.test(xboxBlob ? xboxBlob[1] : f.name) && !parts.slice(0, -1).some(p => /^(saves|storage)$/i.test(p) || /~[0-9a-f]{16}$/i.test(p))) continue;
       const path = parts.map(zipPart).join('/');
       if (seen.has(path.toLowerCase())) continue;
       seen.add(path.toLowerCase()); keep.push({path, file: f});
@@ -1914,6 +1920,7 @@
       const st = await api('/api/platform/open', body);
       S.found = null; returnFile = null; returnTarget = null; returnFrom = null; platSay('');
       S.manualView = 'edit'; S.mainKey = '';
+      if (xboxUI()) { window.SGXboxFlow.update(st); window.SGXboxFlow.go('edit'); }
       onState(st);
       main.focus({preventScroll: true});
     } catch (e) {
@@ -2198,6 +2205,7 @@
         } catch { /* fall back to Find your PS5 */ }
       }
       S.manualView = next.hasSession && next.paired && !mustSignIn(next) ? 'edit' : null; S.mainKey = '';
+      if (xboxUI() && action === 'local-close') window.SGXboxFlow.go('operations');
       onState(next);
       if (action === 'local-return') {
         window.scrollTo({top: 0});
@@ -2802,7 +2810,7 @@
       ${(st.skipped || []).length ? `<div class="callout skipped"><div>Save Garage couldn’t read these saves, so they can’t be edited this time. They stay on the PS5 as they are, and you can edit the other saves as usual. Downloading again later may help.<ul class="skipped-list">${st.skipped.map(x => `
         <li><span>${label(x)}</span>: <span data-no-i18n>${esc(skippedName(x))}</span>${saved(x.savedAt)}${SKIP_NOTE[x.why] ? ` <span class="note">${SKIP_NOTE[x.why]}</span>` : ''}</li>`).join('')}</ul></div></div>` : ''}
       ${home ? taskHub(s) : ''}
-      ${home && st.localEdit ? `<div class="edit-local">${xboxUI() ? window.SGXboxFlow.localPanel() : localPanel(s)}</div>` : ''}
+      ${home && st.localEdit ? `<div class="edit-local">${xboxUI() && st.xboxCloudSession ? window.SGXboxFlow.localPanel() : localPanel(s)}</div>` : ''}
       <section ${home ? 'id="panel" aria-labelledby="glance-h"' : `role="tabpanel" id="panel" aria-labelledby="tab-${sel}"`}>${home ? `<h2 class="h3 glance-h" id="glance-h">At a glance</h2>` : ''}${panel(s)}</section>
       ${home && otherWays ? `<div class="edit-more">${otherWays}</div>` : ''}`;
   }
@@ -16340,7 +16348,7 @@
          <div class="row"><button class="btn" data-act="local-export">${ic('download')}Export the file</button>
            <button class="btn primary" data-act="local-return">${ic('send', 1)}Send to PS5</button></div>`
       : st.localEdit && !isDirty
-      ? `<div class="sum"><span id="pending-title">Edits saved on this computer</span>${slotLine(s)}<small>${xboxUI() ? 'Edit another save, or send them back to Xbox.' : 'Export the file, or prepare to send it to the PS5.'}</small></div>`
+      ? `<div class="sum"><span id="pending-title">Edits saved on this computer</span>${slotLine(s)}<small>${xboxUI() && st.xboxCloudSession ? 'Edit another save, or send them back to Xbox.' : 'Export the file, or prepare to send it to the PS5.'}</small></div>`
       : !n && s.modified && !isDirty
       ? `<div class="sum"><span id="pending-title">Edits waiting to be sent</span>${slotLine(s)}<small>They were saved earlier. Send them to the PS5, or undo them on the Send back step.</small></div>
          <div class="row"><button class="btn primary" data-act="go" data-view="send">${ic('send', 1)}Go to send back</button></div>`

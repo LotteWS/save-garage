@@ -88,7 +88,8 @@ function Get-Credentials([string]$method, [string]$url, [byte[]]$body, [bool]$fo
     # Credentials are generated natively for this method, URL and body; headers are sent below.
     return Await-Native ($user.GetTokenAndSignatureAsync($request)) $tokenType
 }
-function Send-Native([string]$method, [string]$url, $headers, [byte[]]$body, [bool]$forceRefresh = $false) {
+function Send-Native([string]$method, [string]$url, $headers, [byte[]]$body, [bool]$forceRefresh = $false, [int]$responseLimit = 0) {
+    if ($responseLimit -lt 0 -or $responseLimit -gt 4096 -or ($responseLimit -gt 0 -and $method -ne 'GET')) { throw 'Invalid preview request' }
     $script:requestStage = 'GetNativeCredentials'
     $credentials = Get-Credentials $method $url $body $forceRefresh
     $message = New-Object System.Net.Http.HttpRequestMessage ([System.Net.Http.HttpMethod]::new($method)), $url
@@ -104,9 +105,35 @@ function Send-Native([string]$method, [string]$url, $headers, [byte[]]$body, [bo
         $null = $message.Headers.TryAddWithoutValidation('Authorization', [string]$credentials.Token)
         if ($credentials.Signature) { $null = $message.Headers.TryAddWithoutValidation('Signature', [string]$credentials.Signature) }
         $script:requestStage = 'HttpSend'
-        $response = $client.SendAsync($message).GetAwaiter().GetResult()
+        if ($responseLimit -gt 0) {
+            $response = $client.SendAsync($message, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        } else {
+            $response = $client.SendAsync($message).GetAwaiter().GetResult()
+        }
         try {
-            $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+            if ($responseLimit -gt 0) {
+                $bytes = [byte[]]@()
+                if ((-not $message.Headers.Range -or [int]$response.StatusCode -eq 206) -and [int]$response.StatusCode -in @(200, 206)) {
+                    if ($response.Content.Headers.ContentLength -gt $responseLimit) { throw 'Preview response exceeds requested size' }
+                    $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                    try {
+                        $buffer = New-Object byte[] ($responseLimit + 1)
+                        $count = 0
+                        while ($count -lt $buffer.Length) {
+                            $pendingRead = $stream.ReadAsync($buffer, $count, $buffer.Length - $count)
+                            if (-not $pendingRead.Wait(30000)) { throw 'Preview read timed out' }
+                            $read = $pendingRead.GetAwaiter().GetResult()
+                            if ($read -eq 0) { break }
+                            $count += $read
+                        }
+                        if ($count -gt $responseLimit) { throw 'Preview response exceeds requested size' }
+                        $bytes = New-Object byte[] $count
+                        [Array]::Copy($buffer, $bytes, $count)
+                    } finally { $stream.Dispose() }
+                }
+            } else {
+                $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+            }
             $kept = @{}
             foreach ($header in $response.Headers) {
                 if ($header.Key.ToLowerInvariant() -in @('etag', 'x-xbl-lock-ext', 'retry-after', 'x-err', 'x-ms-error-code', 'date', 'ms-cv')) {
@@ -114,6 +141,7 @@ function Send-Native([string]$method, [string]$url, $headers, [byte[]]$body, [bo
                 }
             }
             if ($response.Content.Headers.ContentType) { $kept['content-type'] = [string]$response.Content.Headers.ContentType }
+            if ($response.Content.Headers.ContentRange) { $kept['content-range'] = [string]$response.Content.Headers.ContentRange }
             return @{ status = [int]$response.StatusCode; headers = $kept; body_base64 = [Convert]::ToBase64String($bytes) }
         } finally { $response.Dispose() }
     } finally { $message.Dispose() }
@@ -219,7 +247,7 @@ try {
             if ($method -notin @('GET', 'POST', 'PUT', 'DELETE')) { throw 'Unsupported broker HTTP method' }
             if ($method -eq 'DELETE' -and -not $url.StartsWith($storagePrefix + '/lock?', [StringComparison]::Ordinal)) { throw 'Only lock release DELETE is permitted' }
             $body = [Convert]::FromBase64String([string]$command.body_base64)
-            $reply = Send-Native $method $url $command.headers $body
+            $reply = Send-Native $method $url $command.headers $body $false ([int]$command.response_limit)
         } catch {
             $deep = $_.Exception
             while ($null -ne $deep.InnerException) { $deep = $deep.InnerException }

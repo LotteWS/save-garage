@@ -1,10 +1,11 @@
 # Copyright (C) 2026 LotteWS. GNU GPL v3; see LICENSE.
 """Immutable raw cloud backups with a separate, explicitly editable file tree."""
 import re
+import os
 import shutil
 from pathlib import Path
 from .backup import verify
-from .common import ToolError,read_json,write_json,safe_file,sha,canonical
+from .common import ToolError,read_json,write_json,safe_file,sha,canonical,now
 
 
 def safe_name(value):
@@ -16,10 +17,10 @@ def safe_name(value):
 def create(root):
     root=Path(root).resolve();backup=verify(root)
     entries=[]
-    for i,container in enumerate(backup['containers']):
+    for container in backup['containers']:
         files=[]
         for j,atom in enumerate(container['atoms']):
-            relative=f"editable/{i:04d}-{safe_name(container['container'].get('displayName') or container['container']['fileName'])}/{j:04d}-{safe_name(atom['name'])}"
+            relative=f"editable/{safe_name(container['container']['fileName'])}/{j:04d}-{safe_name(atom['name'])}"
             dest=safe_file(root,relative);dest.parent.mkdir(parents=True,exist_ok=True)
             with dest.open('xb') as f:f.write(safe_file(root,atom['path']).read_bytes())
             files.append({'name':atom['name'],'path':relative})
@@ -74,3 +75,48 @@ def copy_workspace(root,destination):
     if not (destination/'workspace.json').exists():create(destination)
     load(destination)
     return destination
+
+
+def extend(root, incoming):
+    root, incoming = Path(root).resolve(), Path(incoming).resolve()
+    workspace, original = load(root)
+    extra, added = load(incoming)
+    if original['target'] != added['target'] or original['environment'] != added['environment']:
+        raise ToolError('Download belongs to another account or game')
+    names = {c['name'] for c in workspace['containers']}
+    if names.intersection(c['name'] for c in extra['containers']):
+        raise ToolError('A selected slot has already been downloaded')
+    shared = {'title_metadata.json', 'container-index.json'}
+    files = set(added['files']) - shared
+    files.update(f['path'] for c in extra['containers'] for f in c['files'])
+    for name in files:
+        if safe_file(root, name).exists():
+            raise ToolError('A download file already exists')
+    old_backup = (root / 'backup.json').read_bytes()
+    old_workspace = (root / 'workspace.json').read_bytes()
+    original['containers'].extend(added['containers'])
+    original['files'].update({name: added['files'][name] for name in set(added['files']) - shared})
+    original['scope'] = {'kind': 'selected', 'containers': [c['container']['fileName'] for c in original['containers']]}
+    original['updated_utc'] = now()
+    workspace['containers'].extend(extra['containers'])
+    moved = []
+    try:
+        for name in sorted(files):
+            source, destination = safe_file(incoming, name), safe_file(root, name)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, destination)
+            moved.append((source, destination))
+        write_json(root / 'backup.next.json', original)
+        workspace['backup_sha256'] = sha((root / 'backup.next.json').read_bytes())
+        write_json(root / 'workspace.next.json', workspace)
+        os.replace(root / 'backup.next.json', root / 'backup.json')
+        os.replace(root / 'workspace.next.json', root / 'workspace.json')
+        load(root)
+    except Exception:
+        (root / 'backup.json').write_bytes(old_backup)
+        (root / 'workspace.json').write_bytes(old_workspace)
+        for source, destination in reversed(moved):
+            if destination.is_file():
+                source.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(destination, source)
+        raise
